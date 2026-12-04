@@ -1,0 +1,9 @@
+{
+  "appId": "com.lamusic.app",
+  "appName": "La Music",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}
