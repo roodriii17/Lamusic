@@ -47,7 +47,6 @@ export default function App() {
     }
   });
 
-  // Estado de Playlists
   const [playlists, setPlaylists] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem('lamusic_playlists') || '[]');
@@ -76,6 +75,7 @@ export default function App() {
   const pendingTrackRef = useRef(null);
   const queueRef = useRef([]);
   const currentTrackRef = useRef(null);
+  const triedFallbackRef = useRef(false);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -93,29 +93,44 @@ export default function App() {
     localStorage.setItem('lamusic_playlists', JSON.stringify(playlists));
   }, [playlists]);
 
-  // Inicializar motor oficial de YouTube en segundo plano
+  async function fetchTracks(q) {
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) return data;
+      }
+    } catch (e) {
+      console.error('Error buscando canciones:', e);
+    }
+    return [];
+  }
+
+  // Inicializar motor oficial de YouTube cumpliendo tamaño mínimo en viewport
   useEffect(() => {
     function createPlayer() {
       if (playerRef.current) return;
       playerRef.current = new window.YT.Player('yt-hidden-player', {
-        height: '1',
-        width: '1',
-        host: 'https://www.youtube-nocookie.com',
+        height: '240',
+        width: '240',
         playerVars: {
-          autoplay: 0,
+          autoplay: 1,
           controls: 0,
           disablekb: 1,
           fs: 0,
           iv_load_policy: 3,
           modestbranding: 1,
           playsinline: 1,
-          rel: 0
+          rel: 0,
+          origin: window.location.origin
         },
         events: {
-          onReady: () => {
+          onReady: (e) => {
             playerReadyRef.current = true;
+            e.target.setVolume(100);
             if (pendingTrackRef.current) {
-              playerRef.current.loadVideoById(pendingTrackRef.current.id);
+              e.target.loadVideoById(pendingTrackRef.current.id);
+              e.target.playVideo();
               pendingTrackRef.current = null;
             }
           },
@@ -128,7 +143,7 @@ export default function App() {
             } else if (event.data === 2) {
               setIsPlaying(false);
             } else if (event.data === 3) {
-              setStatusMsg('Cargando...');
+              setStatusMsg('Cargando audio...');
             } else if (event.data === 0) {
               setIsPlaying(false);
               const q = queueRef.current;
@@ -140,14 +155,27 @@ export default function App() {
               }
             }
           },
-          onError: () => {
+          onError: async () => {
+            const cur = currentTrackRef.current;
+            // Si la pista oficial tiene bloqueo de inserción, buscar versión alternativa
+            if (cur && !triedFallbackRef.current) {
+              triedFallbackRef.current = true;
+              setStatusMsg('Buscando versión sin bloqueo...');
+              const altTracks = await fetchTracks(`${cur.title} ${cur.artist} letra`);
+              const alt = altTracks.find((t) => t.id !== cur.id);
+              if (alt && playerRef.current && playerReadyRef.current) {
+                playerRef.current.loadVideoById(alt.id);
+                playerRef.current.playVideo();
+                return;
+              }
+            }
+
             setStatusMsg('No disponible, pasando...');
             const q = queueRef.current;
-            const cur = currentTrackRef.current;
             if (q.length > 1 && cur) {
               const idx = q.findIndex((t) => t.id === cur.id);
               const next = q[(idx + 1) % q.length];
-              if (next) setTimeout(() => playTrack(next), 1000);
+              if (next) setTimeout(() => playTrack(next), 800);
             }
           }
         }
@@ -175,19 +203,6 @@ export default function App() {
     }, 500);
     return () => clearInterval(interval);
   }, [isPlaying]);
-
-  async function fetchTracks(q) {
-    try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data) && data.length > 0) return data;
-      }
-    } catch (e) {
-      console.error('Error buscando canciones:', e);
-    }
-    return [];
-  }
 
   useEffect(() => {
     async function loadInitial() {
@@ -268,10 +283,11 @@ export default function App() {
 
   function playTrack(track, listContext = null) {
     if (listContext) setQueue(listContext);
+    triedFallbackRef.current = false;
     setCurrentTrack(track);
     setProgress(0);
     setDuration(0);
-    setStatusMsg('Cargando...');
+    setStatusMsg('Cargando audio...');
 
     if (playerRef.current && playerReadyRef.current) {
       playerRef.current.loadVideoById(track.id);
@@ -312,12 +328,12 @@ export default function App() {
       playerRef.current.pauseVideo();
       setIsPlaying(false);
     } else {
-      const videoData = playerRef.current.getVideoData?.();
-      if (!videoData || videoData.video_id !== currentTrack.id) {
-        playTrack(currentTrack);
-      } else {
+      const state = playerRef.current.getPlayerState?.();
+      if (state === 2 || state === 5) {
         playerRef.current.playVideo();
         setIsPlaying(true);
+      } else {
+        playTrack(currentTrack);
       }
     }
   }
@@ -346,7 +362,6 @@ export default function App() {
     }
   }
 
-  // Funciones de Playlists
   function createPlaylist(name, initialTrack = null) {
     const clean = name.trim();
     if (!clean) return;
@@ -395,8 +410,8 @@ export default function App() {
 
   return (
     <div className="relative min-h-screen bg-[#070709] text-white overflow-hidden select-none">
-      {/* Reproductor invisible de YouTube */}
-      <div className="fixed -top-10 -left-10 w-1 h-1 opacity-0 pointer-events-none overflow-hidden">
+      {/* Reproductor dentro del viewport (>=240x240) tapado por la interfaz para evitar bloqueo de Chrome */}
+      <div className="fixed inset-0 m-auto w-[240px] h-[240px] z-0 opacity-[0.01] pointer-events-none">
         <div id="yt-hidden-player" />
       </div>
 
@@ -677,7 +692,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Tus Playlists */}
             <section className="space-y-2.5">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-white/50">
                 Playlists ({playlists.length})
@@ -702,7 +716,7 @@ export default function App() {
                           <img
                             src={pl.tracks[0].cover}
                             alt={pl.name}
-                            className="w-13 h-13 w-12 h-12 rounded-xl object-cover shrink-0"
+                            className="w-12 h-12 rounded-xl object-cover shrink-0"
                           />
                         ) : (
                           <div className="w-12 h-12 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
@@ -734,7 +748,6 @@ export default function App() {
               )}
             </section>
 
-            {/* Canciones favoritas */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-white/50">
@@ -793,7 +806,6 @@ export default function App() {
           </div>
         )}
 
-        {/* VISTA DETALLE DE UNA PLAYLIST */}
         {tab === 'library' && activePlaylist && (
           <div className="space-y-5">
             <div className="flex items-center justify-between">
@@ -907,7 +919,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Crear playlist rápida con esta canción */}
             <div className="flex gap-2">
               <input
                 type="text"
@@ -924,7 +935,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Lista de playlists existentes */}
             <div className="max-h-56 overflow-y-auto space-y-2 no-scrollbar">
               {playlists.map((pl) => {
                 const included = pl.tracks.some((t) => t.id === trackToAdd.id);
