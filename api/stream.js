@@ -1,44 +1,52 @@
-import { Innertube, UniversalCache } from 'youtubei.js';
 import { Readable } from 'stream';
 
-let yt = null;
+const PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.projectsegfau.lt',
+  'https://pipedapi.moomoo.me',
+  'https://pipedapi.leptons.xyz'
+];
+
+const INVIDIOUS_INSTANCES = [
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://invidious.jing.rocks',
+  'https://yt.artemislena.eu',
+  'https://invidious.privacyredirect.com'
+];
+
+async function fetchWithTimeout(url, options = {}, ms = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default async function handler(req, res) {
   const { id } = req.query;
   if (!id) return res.status(400).send('Falta id');
 
-  // 1. Intentar extracción directa con youtubei.js
-  try {
-    if (!yt) {
-      yt = await Innertube.create({
-        cache: new UniversalCache(false),
-        generate_session_locally: true
-      });
-    }
+  const rangeHeader = req.headers.range;
+  const audioReqHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+  };
+  if (rangeHeader) audioReqHeaders.Range = rangeHeader;
 
-    for (const client of ['IOS', 'TV_EMBEDDED', 'ANDROID']) {
-      try {
-        const info = await yt.getBasicInfo(id, client);
-        const format =
-          info.chooseFormat({ type: 'audio', quality: 'best', format: 'mp4' }) ||
-          info.chooseFormat({ type: 'audio', quality: 'best' });
+  // 1. Intentar con instancias de Invidious (proxy local=true)
+  for (const base of INVIDIOUS_INSTANCES) {
+    try {
+      const proxyUrl = `${base}/latest_version?id=${encodeURIComponent(id)}&itag=140&local=true`;
+      const attempt = await fetchWithTimeout(proxyUrl, { headers: audioReqHeaders }, 5000);
 
-        if (!format) continue;
-        const streamUrl = format.url || (await format.decipher(yt.session.player));
-        if (!streamUrl || typeof streamUrl !== 'string') continue;
-
-        const headers = {
-          'User-Agent':
-            client === 'IOS'
-              ? 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)'
-              : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        };
-        if (req.headers.range) headers.Range = req.headers.range;
-
-        const attempt = await fetch(streamUrl, { headers });
-        if ((attempt.ok || attempt.status === 206) && attempt.body) {
+      if ((attempt.ok || attempt.status === 206) && attempt.body) {
+        const contentType = attempt.headers.get('content-type') || '';
+        if (contentType.includes('audio') || contentType.includes('octet-stream')) {
           res.status(attempt.status);
-          res.setHeader('Content-Type', attempt.headers.get('content-type') || 'audio/mp4');
+          res.setHeader('Content-Type', contentType || 'audio/mp4');
           if (attempt.headers.get('content-length')) {
             res.setHeader('Content-Length', attempt.headers.get('content-length'));
           }
@@ -48,45 +56,42 @@ export default async function handler(req, res) {
           res.setHeader('Accept-Ranges', 'bytes');
           return Readable.fromWeb(attempt.body).pipe(res);
         }
-      } catch {
-        // Siguiente cliente
-      }
-    }
-  } catch {
-    // Pasa al respaldo
-  }
-
-  // 2. Respaldo si YouTube bloquea la IP de Vercel (túnel directo de audio)
-  const cobaltInstances = [
-    'https://api.cobalt.tools',
-    'https://cobalt-api.kwiatekmiki.com',
-    'https://cobalt.canine.tools'
-  ];
-
-  for (const base of cobaltInstances) {
-    try {
-      const cRes = await fetch(base, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          url: `https://www.youtube.com/watch?v=${id}`,
-          downloadMode: 'audio',
-          audioFormat: 'mp3'
-        })
-      });
-
-      if (!cRes.ok) continue;
-      const data = await cRes.json();
-      if (data.url) {
-        return res.redirect(302, data.url);
       }
     } catch {
       // Siguiente instancia
     }
   }
 
-  return res.status(502).send('No se pudo obtener el flujo de audio');
+  // 2. Intentar con instancias de Piped
+  for (const base of PIPED_INSTANCES) {
+    try {
+      const metaRes = await fetchWithTimeout(`${base}/streams/${encodeURIComponent(id)}`, {}, 4500);
+      if (!metaRes.ok) continue;
+
+      const data = await metaRes.json();
+      const streams = (data.audioStreams || [])
+        .filter((s) => s.url && (s.mimeType?.includes('mp4') || s.mimeType?.includes('webm')))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+      if (streams.length === 0) continue;
+
+      const attempt = await fetchWithTimeout(streams[0].url, { headers: audioReqHeaders }, 5000);
+      if ((attempt.ok || attempt.status === 206) && attempt.body) {
+        res.status(attempt.status);
+        res.setHeader('Content-Type', attempt.headers.get('content-type') || 'audio/mp4');
+        if (attempt.headers.get('content-length')) {
+          res.setHeader('Content-Length', attempt.headers.get('content-length'));
+        }
+        if (attempt.headers.get('content-range')) {
+          res.setHeader('Content-Range', attempt.headers.get('content-range'));
+        }
+        res.setHeader('Accept-Ranges', 'bytes');
+        return Readable.fromWeb(attempt.body).pipe(res);
+      }
+    } catch {
+      // Siguiente instancia
+    }
+  }
+
+  return res.status(502).send('No se pudo obtener el flujo de audio en ninguna instancia');
 }
