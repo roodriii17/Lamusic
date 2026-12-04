@@ -26,11 +26,21 @@ const DEFAULT_QUERIES = [
   'Myke Towers'
 ];
 
+// Lista de instancias públicas de Piped en rotación automática
+const PUBLIC_PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://pipedapi.tokhmi.xyz',
+  'https://api.piped.projectsegfau.lt',
+  'https://pipedapi.moomoo.me'
+];
+
 export default function App() {
   const [tab, setTab] = useState('home');
-  const [backendUrl, setBackendUrl] = useState(() => localStorage.getItem('lamusic_backend') || '');
+  const [customApi, setCustomApi] = useState(() => localStorage.getItem('lamusic_backend') || '');
   const [showSettings, setShowSettings] = useState(false);
-  const [tempUrl, setTempUrl] = useState(backendUrl);
+  const [tempUrl, setTempUrl] = useState(customApi);
+  const [statusMsg, setStatusMsg] = useState('');
 
   const [quickGrid, setQuickGrid] = useState([]);
   const [trending, setTrending] = useState([]);
@@ -63,37 +73,55 @@ export default function App() {
     localStorage.setItem('lamusic_favs', JSON.stringify(favorites));
   }, [favorites]);
 
-  // Carga inicial desde backend o fallback automático a iTunes API
-  useEffect(() => {
-    async function loadInitial() {
-      const results = await fetchTracks('Anuel AA Bad Bunny Feid Quevedo');
-      if (results.length > 0) {
-        setQuickGrid(results.slice(0, 6));
-        setTrending(results.slice(6, 16));
-        setQueue(results);
-        if (!currentTrack) setCurrentTrack(results[0]);
-      }
+  function getInstancesList() {
+    if (customApi.trim()) {
+      return [customApi.trim().replace(/\/$/, ''), ...PUBLIC_PIPED_INSTANCES];
     }
-    loadInitial();
-  }, [backendUrl]);
+    return PUBLIC_PIPED_INSTANCES;
+  }
 
-  // Buscar canciones (usa tu backend Node.js si está configurado, o iTunes API como respaldo)
+  // Buscar canciones completas en APIs públicas de Piped (con respaldo a iTunes)
   async function fetchTracks(q) {
-    if (backendUrl.trim()) {
+    const instances = getInstancesList();
+
+    for (const base of instances) {
       try {
-        const cleanBase = backendUrl.replace(/\/$/, '');
-        const res = await fetch(`${cleanBase}/api/search?q=${encodeURIComponent(q)}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 0) {
-            return data.map((item) => ({ ...item, source: 'backend' }));
-          }
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4500);
+
+        const res = await fetch(
+          `${base}/search?q=${encodeURIComponent(q)}&filter=music_songs`,
+          { signal: controller.signal }
+        );
+        clearTimeout(timeout);
+
+        if (!res.ok) continue;
+        const data = await res.json();
+        const items = data.items || [];
+
+        if (items.length > 0) {
+          return items
+            .filter((item) => item.url && item.url.includes('v='))
+            .slice(0, 20)
+            .map((item) => {
+              const videoId = item.url.split('v=')[1]?.split('&')[0];
+              return {
+                id: videoId,
+                title: item.title || 'Sin título',
+                artist: (item.uploaderName || 'Artista').replace(' - Topic', ''),
+                album: '',
+                cover: item.thumbnail || '',
+                source: 'piped',
+                instance: base
+              };
+            });
         }
-      } catch (e) {
-        console.warn('Backend no accesible, usando API pública:', e);
+      } catch {
+        // Prueba la siguiente instancia pública
       }
     }
 
+    // Respaldo si todas las instancias públicas están saturadas
     try {
       const res = await fetch(
         `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=18`
@@ -116,6 +144,19 @@ export default function App() {
   }
 
   useEffect(() => {
+    async function loadInitial() {
+      const results = await fetchTracks('Anuel AA Bad Bunny Feid Quevedo');
+      if (results.length > 0) {
+        setQuickGrid(results.slice(0, 6));
+        setTrending(results.slice(6, 16));
+        setQueue(results);
+        if (!currentTrack) setCurrentTrack(results[0]);
+      }
+    }
+    loadInitial();
+  }, [customApi]);
+
+  useEffect(() => {
     const delay = setTimeout(async () => {
       if (!searchQuery.trim()) {
         setSearchResults([]);
@@ -125,9 +166,9 @@ export default function App() {
       const tracks = await fetchTracks(searchQuery);
       setSearchResults(tracks);
       setLoadingSearch(false);
-    }, 350);
+    }, 400);
     return () => clearTimeout(delay);
-  }, [searchQuery, backendUrl]);
+  }, [searchQuery, customApi]);
 
   // Extraer color ambiental de la carátula
   useEffect(() => {
@@ -181,21 +222,47 @@ export default function App() {
     loadLyrics();
   }, [currentTrack, showLyrics]);
 
+  async function resolvePipedStream(videoId, preferredInstance) {
+    const instances = preferredInstance
+      ? [preferredInstance, ...getInstancesList().filter((i) => i !== preferredInstance)]
+      : getInstancesList();
+
+    for (const base of instances) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        const res = await fetch(`${base}/streams/${videoId}`, {
+          signal: controller.signal
+        });
+        clearTimeout(timeout);
+
+        if (!res.ok) continue;
+        const data = await res.json();
+        const audioStreams = (data.audioStreams || [])
+          .filter((s) => s.url && (s.mimeType?.includes('mp4') || s.mimeType?.includes('webm')))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+        if (audioStreams.length > 0) {
+          return audioStreams[0].url;
+        }
+      } catch {
+        // Siguiente instancia
+      }
+    }
+    return null;
+  }
+
   async function playTrack(track, listContext = null) {
     if (listContext) setQueue(listContext);
     setCurrentTrack(track);
+    setStatusMsg('Cargando audio...');
 
-    let audioSrc = track.streamUrl;
-    if (track.source === 'backend' && backendUrl.trim()) {
-      try {
-        const cleanBase = backendUrl.replace(/\/$/, '');
-        const res = await fetch(`${cleanBase}/api/stream/${track.id}`);
-        const data = await res.json();
-        if (data.url) audioSrc = data.url;
-      } catch (err) {
-        console.error('Error obteniendo stream:', err);
-      }
+    let audioSrc = track.streamUrl || null;
+    if (track.source === 'piped') {
+      audioSrc = await resolvePipedStream(track.id, track.instance);
     }
+
+    setStatusMsg('');
 
     if (audioRef.current && audioSrc) {
       audioRef.current.src = audioSrc;
@@ -204,6 +271,7 @@ export default function App() {
         setIsPlaying(true);
       } catch (e) {
         console.error('Error reproduciendo:', e);
+        setStatusMsg('No se pudo reproducir este flujo');
       }
 
       if ('mediaSession' in navigator) {
@@ -224,6 +292,8 @@ export default function App() {
         navigator.mediaSession.setActionHandler('nexttrack', handleNext);
         navigator.mediaSession.setActionHandler('previoustrack', handlePrev);
       }
+    } else {
+      setStatusMsg('Stream no disponible ahora, prueba otra');
     }
   }
 
@@ -309,11 +379,11 @@ export default function App() {
               </div>
               <button
                 onClick={() => {
-                  setTempUrl(backendUrl);
+                  setTempUrl(customApi);
                   setShowSettings(true);
                 }}
                 className="p-2 rounded-full liquid-glass-card text-white/80 active:scale-95 transition"
-                title="Configurar servidor"
+                title="Instancia Piped personalizada"
               >
                 <Settings className="w-4 h-4" />
               </button>
@@ -571,7 +641,9 @@ export default function App() {
               />
               <div className="min-w-0">
                 <p className="text-xs font-semibold truncate">{currentTrack.title}</p>
-                <p className="text-[11px] text-white/65 truncate">{currentTrack.artist}</p>
+                <p className="text-[11px] text-white/65 truncate">
+                  {statusMsg || currentTrack.artist}
+                </p>
               </div>
             </div>
 
@@ -697,7 +769,9 @@ export default function App() {
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="text-xl font-bold truncate">{currentTrack.title}</h2>
-                <p className="text-sm text-white/65 truncate">{currentTrack.artist}</p>
+                <p className="text-sm text-white/65 truncate">
+                  {statusMsg || currentTrack.artist}
+                </p>
               </div>
               <button onClick={(e) => toggleFavorite(currentTrack, e)} className="p-2">
                 <Heart
@@ -755,37 +829,36 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL CONFIGURACIÓN SERVIDOR */}
+      {/* MODAL CONFIGURACIÓN INSTANCIA PIPED */}
       {showSettings && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-5">
           <div className="w-full max-w-sm rounded-3xl liquid-glass p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold">Servidor de Audio Completo</h3>
+              <h3 className="text-base font-bold">Instancia API Pública</h3>
               <button onClick={() => setShowSettings(false)} className="text-white/60">
                 <X className="w-5 h-5" />
               </button>
             </div>
             <p className="text-xs text-white/70 leading-relaxed">
-              Pega la URL de tu servidor Node.js (ej. <code>http://192.168.1.50:3001</code> o tu
-              dominio en Render/Railway) para reproducir canciones enteras sin límite. Si lo dejas
-              vacío, usa el modo directo.
+              La app ya rota automáticamente entre 5 APIs públicas de Piped para canciones enteras.
+              Si quieres priorizar una instancia concreta, pégala aquí (opcional):
             </p>
             <input
               type="text"
               value={tempUrl}
               onChange={(e) => setTempUrl(e.target.value)}
-              placeholder="http://192.168.1.50:3001"
+              placeholder="https://pipedapi.kavin.rocks"
               className="w-full px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/15 text-xs text-white focus:outline-none"
             />
             <button
               onClick={() => {
                 localStorage.setItem('lamusic_backend', tempUrl.trim());
-                setBackendUrl(tempUrl.trim());
+                setCustomApi(tempUrl.trim());
                 setShowSettings(false);
               }}
               className="w-full py-2.5 rounded-xl bg-white text-black text-xs font-bold flex items-center justify-center gap-1.5"
             >
-              <Check className="w-4 h-4" /> Guardar conexión
+              <Check className="w-4 h-4" /> Guardar
             </button>
           </div>
         </div>
