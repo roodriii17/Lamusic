@@ -11,10 +11,8 @@ import {
   ChevronDown,
   Shuffle,
   Repeat,
-  Settings,
   Mic2,
-  X,
-  Check
+  X
 } from 'lucide-react';
 
 const DEFAULT_QUERIES = [
@@ -26,20 +24,8 @@ const DEFAULT_QUERIES = [
   'Myke Towers'
 ];
 
-// Lista de instancias públicas de Piped en rotación automática
-const PUBLIC_PIPED_INSTANCES = [
-  'https://pipedapi.kavin.rocks',
-  'https://pipedapi.adminforge.de',
-  'https://pipedapi.tokhmi.xyz',
-  'https://api.piped.projectsegfau.lt',
-  'https://pipedapi.moomoo.me'
-];
-
 export default function App() {
   const [tab, setTab] = useState('home');
-  const [customApi, setCustomApi] = useState(() => localStorage.getItem('lamusic_backend') || '');
-  const [showSettings, setShowSettings] = useState(false);
-  const [tempUrl, setTempUrl] = useState(customApi);
   const [statusMsg, setStatusMsg] = useState('');
 
   const [quickGrid, setQuickGrid] = useState([]);
@@ -73,76 +59,21 @@ export default function App() {
     localStorage.setItem('lamusic_favs', JSON.stringify(favorites));
   }, [favorites]);
 
-  function getInstancesList() {
-    if (customApi.trim()) {
-      return [customApi.trim().replace(/\/$/, ''), ...PUBLIC_PIPED_INSTANCES];
-    }
-    return PUBLIC_PIPED_INSTANCES;
-  }
-
-  // Buscar canciones completas en APIs públicas de Piped (con respaldo a iTunes)
+  // Buscar canciones directamente en la API de YouTube Music en Vercel
   async function fetchTracks(q) {
-    const instances = getInstancesList();
-
-    for (const base of instances) {
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 4500);
-
-        const res = await fetch(
-          `${base}/search?q=${encodeURIComponent(q)}&filter=music_songs`,
-          { signal: controller.signal }
-        );
-        clearTimeout(timeout);
-
-        if (!res.ok) continue;
-        const data = await res.json();
-        const items = data.items || [];
-
-        if (items.length > 0) {
-          return items
-            .filter((item) => item.url && item.url.includes('v='))
-            .slice(0, 20)
-            .map((item) => {
-              const videoId = item.url.split('v=')[1]?.split('&')[0];
-              return {
-                id: videoId,
-                title: item.title || 'Sin título',
-                artist: (item.uploaderName || 'Artista').replace(' - Topic', ''),
-                album: '',
-                cover: item.thumbnail || '',
-                source: 'piped',
-                instance: base
-              };
-            });
-        }
-      } catch {
-        // Prueba la siguiente instancia pública
-      }
-    }
-
-    // Respaldo si todas las instancias públicas están saturadas
     try {
-      const res = await fetch(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=18`
-      );
-      const data = await res.json();
-      return (data.results || [])
-        .filter((item) => item.previewUrl)
-        .map((item) => ({
-          id: String(item.trackId),
-          title: item.trackName,
-          artist: item.artistName,
-          album: item.collectionName,
-          cover: item.artworkUrl100.replace('100x100bb', '600x600bb'),
-          streamUrl: item.previewUrl,
-          source: 'itunes'
-        }));
-    } catch {
-      return [];
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) return data;
+      }
+    } catch (e) {
+      console.error('Error buscando canciones:', e);
     }
+    return [];
   }
 
+  // Carga inicial al abrir la app
   useEffect(() => {
     async function loadInitial() {
       const results = await fetchTracks('Anuel AA Bad Bunny Feid Quevedo');
@@ -154,8 +85,9 @@ export default function App() {
       }
     }
     loadInitial();
-  }, [customApi]);
+  }, []);
 
+  // Buscador en tiempo real
   useEffect(() => {
     const delay = setTimeout(async () => {
       if (!searchQuery.trim()) {
@@ -168,9 +100,9 @@ export default function App() {
       setLoadingSearch(false);
     }, 400);
     return () => clearTimeout(delay);
-  }, [searchQuery, customApi]);
+  }, [searchQuery]);
 
-  // Extraer color ambiental de la carátula
+  // Extraer colores ambientales de la carátula
   useEffect(() => {
     if (!currentTrack?.cover) return;
     const img = new Image();
@@ -195,7 +127,7 @@ export default function App() {
     };
   }, [currentTrack?.cover]);
 
-  // Cargar letra real desde LRCLIB
+  // Cargar letra desde LRCLIB
   useEffect(() => {
     if (!currentTrack || !showLyrics) return;
     async function loadLyrics() {
@@ -222,56 +154,22 @@ export default function App() {
     loadLyrics();
   }, [currentTrack, showLyrics]);
 
-  async function resolvePipedStream(videoId, preferredInstance) {
-    const instances = preferredInstance
-      ? [preferredInstance, ...getInstancesList().filter((i) => i !== preferredInstance)]
-      : getInstancesList();
-
-    for (const base of instances) {
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 5000);
-        const res = await fetch(`${base}/streams/${videoId}`, {
-          signal: controller.signal
-        });
-        clearTimeout(timeout);
-
-        if (!res.ok) continue;
-        const data = await res.json();
-        const audioStreams = (data.audioStreams || [])
-          .filter((s) => s.url && (s.mimeType?.includes('mp4') || s.mimeType?.includes('webm')))
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-
-        if (audioStreams.length > 0) {
-          return audioStreams[0].url;
-        }
-      } catch {
-        // Siguiente instancia
-      }
-    }
-    return null;
-  }
-
   async function playTrack(track, listContext = null) {
     if (listContext) setQueue(listContext);
     setCurrentTrack(track);
-    setStatusMsg('Cargando audio...');
+    setStatusMsg('Cargando de YouTube Music...');
 
-    let audioSrc = track.streamUrl || null;
-    if (track.source === 'piped') {
-      audioSrc = await resolvePipedStream(track.id, track.instance);
-    }
+    const audioSrc = `/api/stream?id=${encodeURIComponent(track.id)}`;
 
-    setStatusMsg('');
-
-    if (audioRef.current && audioSrc) {
+    if (audioRef.current) {
       audioRef.current.src = audioSrc;
       try {
         await audioRef.current.play();
         setIsPlaying(true);
+        setStatusMsg('');
       } catch (e) {
         console.error('Error reproduciendo:', e);
-        setStatusMsg('No se pudo reproducir este flujo');
+        setStatusMsg('Error al reproducir');
       }
 
       if ('mediaSession' in navigator) {
@@ -292,8 +190,6 @@ export default function App() {
         navigator.mediaSession.setActionHandler('nexttrack', handleNext);
         navigator.mediaSession.setActionHandler('previoustrack', handlePrev);
       }
-    } else {
-      setStatusMsg('Stream no disponible ahora, prueba otra');
     }
   }
 
@@ -352,6 +248,7 @@ export default function App() {
         ref={audioRef}
         onTimeUpdate={() => setProgress(audioRef.current?.currentTime || 0)}
         onLoadedMetadata={() => setDuration(audioRef.current?.duration || 0)}
+        onPlaying={() => setStatusMsg('')}
         onEnded={handleNext}
       />
 
@@ -377,16 +274,9 @@ export default function App() {
                 </div>
                 <h1 className="text-xl font-bold tracking-tight">La Music</h1>
               </div>
-              <button
-                onClick={() => {
-                  setTempUrl(customApi);
-                  setShowSettings(true);
-                }}
-                className="p-2 rounded-full liquid-glass-card text-white/80 active:scale-95 transition"
-                title="Instancia Piped personalizada"
-              >
-                <Settings className="w-4 h-4" />
-              </button>
+              <span className="text-[11px] font-medium px-2.5 py-1 rounded-full liquid-glass-card text-emerald-400">
+                YT Music HD
+              </span>
             </div>
 
             {/* Pills de filtro rápido */}
@@ -540,7 +430,7 @@ export default function App() {
             )}
 
             {loadingSearch && (
-              <p className="text-xs text-white/60 text-center py-6">Buscando canciones...</p>
+              <p className="text-xs text-white/60 text-center py-6">Buscando en YouTube Music...</p>
             )}
 
             <div className="space-y-2">
@@ -825,41 +715,6 @@ export default function App() {
                 <Repeat className="w-5 h-5" />
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL CONFIGURACIÓN INSTANCIA PIPED */}
-      {showSettings && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-5">
-          <div className="w-full max-w-sm rounded-3xl liquid-glass p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold">Instancia API Pública</h3>
-              <button onClick={() => setShowSettings(false)} className="text-white/60">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <p className="text-xs text-white/70 leading-relaxed">
-              La app ya rota automáticamente entre 5 APIs públicas de Piped para canciones enteras.
-              Si quieres priorizar una instancia concreta, pégala aquí (opcional):
-            </p>
-            <input
-              type="text"
-              value={tempUrl}
-              onChange={(e) => setTempUrl(e.target.value)}
-              placeholder="https://pipedapi.kavin.rocks"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/15 text-xs text-white focus:outline-none"
-            />
-            <button
-              onClick={() => {
-                localStorage.setItem('lamusic_backend', tempUrl.trim());
-                setCustomApi(tempUrl.trim());
-                setShowSettings(false);
-              }}
-              className="w-full py-2.5 rounded-xl bg-white text-black text-xs font-bold flex items-center justify-center gap-1.5"
-            >
-              <Check className="w-4 h-4" /> Guardar
-            </button>
           </div>
         </div>
       )}
