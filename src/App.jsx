@@ -12,7 +12,12 @@ import {
   Shuffle,
   Repeat,
   Mic2,
-  X
+  X,
+  Plus,
+  Check,
+  Trash2,
+  ArrowLeft,
+  ListMusic
 } from 'lucide-react';
 
 const DEFAULT_QUERIES = [
@@ -42,6 +47,19 @@ export default function App() {
     }
   });
 
+  // Estado de Playlists
+  const [playlists, setPlaylists] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('lamusic_playlists') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [activePlaylistId, setActivePlaylistId] = useState(null);
+  const [trackToAdd, setTrackToAdd] = useState(null);
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [creatingInLib, setCreatingInLib] = useState(false);
+
   const [queue, setQueue] = useState([]);
   const [currentTrack, setCurrentTrack] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -53,13 +71,111 @@ export default function App() {
   const [loadingLyrics, setLoadingLyrics] = useState(false);
   const [ambientColors, setAmbientColors] = useState(['#1e3a8a', '#311042']);
 
-  const audioRef = useRef(null);
+  const playerRef = useRef(null);
+  const playerReadyRef = useRef(false);
+  const pendingTrackRef = useRef(null);
+  const queueRef = useRef([]);
+  const currentTrackRef = useRef(null);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
+
+  useEffect(() => {
+    currentTrackRef.current = currentTrack;
+  }, [currentTrack]);
 
   useEffect(() => {
     localStorage.setItem('lamusic_favs', JSON.stringify(favorites));
   }, [favorites]);
 
-  // Buscar canciones directamente en la API de YouTube Music en Vercel
+  useEffect(() => {
+    localStorage.setItem('lamusic_playlists', JSON.stringify(playlists));
+  }, [playlists]);
+
+  // Inicializar motor oficial de YouTube en segundo plano
+  useEffect(() => {
+    function createPlayer() {
+      if (playerRef.current) return;
+      playerRef.current = new window.YT.Player('yt-hidden-player', {
+        height: '1',
+        width: '1',
+        host: 'https://www.youtube-nocookie.com',
+        playerVars: {
+          autoplay: 0,
+          controls: 0,
+          disablekb: 1,
+          fs: 0,
+          iv_load_policy: 3,
+          modestbranding: 1,
+          playsinline: 1,
+          rel: 0
+        },
+        events: {
+          onReady: () => {
+            playerReadyRef.current = true;
+            if (pendingTrackRef.current) {
+              playerRef.current.loadVideoById(pendingTrackRef.current.id);
+              pendingTrackRef.current = null;
+            }
+          },
+          onStateChange: (event) => {
+            if (event.data === 1) {
+              setIsPlaying(true);
+              setStatusMsg('');
+              const dur = playerRef.current?.getDuration?.() || 0;
+              if (dur > 0) setDuration(dur);
+            } else if (event.data === 2) {
+              setIsPlaying(false);
+            } else if (event.data === 3) {
+              setStatusMsg('Cargando...');
+            } else if (event.data === 0) {
+              setIsPlaying(false);
+              const q = queueRef.current;
+              const cur = currentTrackRef.current;
+              if (q.length && cur) {
+                const idx = q.findIndex((t) => t.id === cur.id);
+                const next = q[(idx + 1) % q.length];
+                if (next) playTrack(next);
+              }
+            }
+          },
+          onError: () => {
+            setStatusMsg('No disponible, pasando...');
+            const q = queueRef.current;
+            const cur = currentTrackRef.current;
+            if (q.length > 1 && cur) {
+              const idx = q.findIndex((t) => t.id === cur.id);
+              const next = q[(idx + 1) % q.length];
+              if (next) setTimeout(() => playTrack(next), 1000);
+            }
+          }
+        }
+      });
+    }
+
+    if (window.YT && window.YT.Player) {
+      createPlayer();
+    } else {
+      const tag = document.createElement('script');
+      tag.src = 'https://www.youtube.com/iframe_api';
+      document.body.appendChild(tag);
+      window.onYouTubeIframeAPIReady = createPlayer;
+    }
+  }, []);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (playerRef.current && playerReadyRef.current && isPlaying) {
+        const cur = playerRef.current.getCurrentTime?.() || 0;
+        const dur = playerRef.current.getDuration?.() || 0;
+        setProgress(cur);
+        if (dur > 0) setDuration(dur);
+      }
+    }, 500);
+    return () => clearInterval(interval);
+  }, [isPlaying]);
+
   async function fetchTracks(q) {
     try {
       const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
@@ -73,7 +189,6 @@ export default function App() {
     return [];
   }
 
-  // Carga inicial al abrir la app
   useEffect(() => {
     async function loadInitial() {
       const results = await fetchTracks('Anuel AA Bad Bunny Feid Quevedo');
@@ -87,7 +202,6 @@ export default function App() {
     loadInitial();
   }, []);
 
-  // Buscador en tiempo real
   useEffect(() => {
     const delay = setTimeout(async () => {
       if (!searchQuery.trim()) {
@@ -102,7 +216,6 @@ export default function App() {
     return () => clearTimeout(delay);
   }, [searchQuery]);
 
-  // Extraer colores ambientales de la carátula
   useEffect(() => {
     if (!currentTrack?.cover) return;
     const img = new Image();
@@ -127,7 +240,6 @@ export default function App() {
     };
   }, [currentTrack?.cover]);
 
-  // Cargar letra desde LRCLIB
   useEffect(() => {
     if (!currentTrack || !showLyrics) return;
     async function loadLyrics() {
@@ -154,56 +266,57 @@ export default function App() {
     loadLyrics();
   }, [currentTrack, showLyrics]);
 
-  async function playTrack(track, listContext = null) {
+  function playTrack(track, listContext = null) {
     if (listContext) setQueue(listContext);
     setCurrentTrack(track);
-    setStatusMsg('Cargando de YouTube Music...');
+    setProgress(0);
+    setDuration(0);
+    setStatusMsg('Cargando...');
 
-    const audioSrc = `/api/stream?id=${encodeURIComponent(track.id)}`;
+    if (playerRef.current && playerReadyRef.current) {
+      playerRef.current.loadVideoById(track.id);
+      playerRef.current.playVideo();
+    } else {
+      pendingTrackRef.current = track;
+    }
 
-    if (audioRef.current) {
-      audioRef.current.src = audioSrc;
-      try {
-        await audioRef.current.play();
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title,
+        artist: track.artist,
+        album: track.album || 'La Music',
+        artwork: [{ src: track.cover, sizes: '512x512', type: 'image/jpeg' }]
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        playerRef.current?.playVideo();
         setIsPlaying(true);
-        setStatusMsg('');
-      } catch (e) {
-        console.error('Error reproduciendo:', e);
-        setStatusMsg('Error al reproducir');
-      }
-
-      if ('mediaSession' in navigator) {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: track.title,
-          artist: track.artist,
-          album: track.album || 'La Music',
-          artwork: [{ src: track.cover, sizes: '512x512', type: 'image/jpeg' }]
-        });
-        navigator.mediaSession.setActionHandler('play', () => {
-          audioRef.current?.play();
-          setIsPlaying(true);
-        });
-        navigator.mediaSession.setActionHandler('pause', () => {
-          audioRef.current?.pause();
-          setIsPlaying(false);
-        });
-        navigator.mediaSession.setActionHandler('nexttrack', handleNext);
-        navigator.mediaSession.setActionHandler('previoustrack', handlePrev);
-      }
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        playerRef.current?.pauseVideo();
+        setIsPlaying(false);
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', handleNext);
+      navigator.mediaSession.setActionHandler('previoustrack', handlePrev);
     }
   }
 
   function togglePlay(e) {
     if (e) e.stopPropagation();
-    if (!audioRef.current || !currentTrack) return;
+    if (!currentTrack) return;
+    if (!playerRef.current || !playerReadyRef.current) {
+      playTrack(currentTrack);
+      return;
+    }
+
     if (isPlaying) {
-      audioRef.current.pause();
+      playerRef.current.pauseVideo();
       setIsPlaying(false);
     } else {
-      if (!audioRef.current.src) {
+      const videoData = playerRef.current.getVideoData?.();
+      if (!videoData || videoData.video_id !== currentTrack.id) {
         playTrack(currentTrack);
       } else {
-        audioRef.current.play();
+        playerRef.current.playVideo();
         setIsPlaying(true);
       }
     }
@@ -233,6 +346,43 @@ export default function App() {
     }
   }
 
+  // Funciones de Playlists
+  function createPlaylist(name, initialTrack = null) {
+    const clean = name.trim();
+    if (!clean) return;
+    const newPl = {
+      id: Date.now().toString(),
+      name: clean,
+      tracks: initialTrack ? [initialTrack] : []
+    };
+    setPlaylists([newPl, ...playlists]);
+    setNewPlaylistName('');
+    setCreatingInLib(false);
+    if (initialTrack) {
+      setTrackToAdd(null);
+    }
+  }
+
+  function toggleTrackInPlaylist(playlistId, track) {
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        const exists = pl.tracks.some((t) => t.id === track.id);
+        return {
+          ...pl,
+          tracks: exists
+            ? pl.tracks.filter((t) => t.id !== track.id)
+            : [...pl.tracks, track]
+        };
+      })
+    );
+  }
+
+  function deletePlaylist(playlistId) {
+    setPlaylists((prev) => prev.filter((pl) => pl.id !== playlistId));
+    if (activePlaylistId === playlistId) setActivePlaylistId(null);
+  }
+
   function formatTime(sec) {
     if (!sec || isNaN(sec)) return '0:00';
     const m = Math.floor(sec / 60);
@@ -241,18 +391,16 @@ export default function App() {
   }
 
   const isFav = currentTrack && favorites.some((f) => f.id === currentTrack.id);
+  const activePlaylist = playlists.find((p) => p.id === activePlaylistId);
 
   return (
     <div className="relative min-h-screen bg-[#070709] text-white overflow-hidden select-none">
-      <audio
-        ref={audioRef}
-        onTimeUpdate={() => setProgress(audioRef.current?.currentTime || 0)}
-        onLoadedMetadata={() => setDuration(audioRef.current?.duration || 0)}
-        onPlaying={() => setStatusMsg('')}
-        onEnded={handleNext}
-      />
+      {/* Reproductor invisible de YouTube */}
+      <div className="fixed -top-10 -left-10 w-1 h-1 opacity-0 pointer-events-none overflow-hidden">
+        <div id="yt-hidden-player" />
+      </div>
 
-      {/* Luces ambientales Liquid Glass reactivas a la carátula */}
+      {/* Luces ambientales Liquid Glass */}
       <div
         className="pointer-events-none fixed -top-24 -left-24 w-96 h-96 rounded-full opacity-35 blur-[110px] transition-colors duration-1000"
         style={{ backgroundColor: ambientColors[0] }}
@@ -266,7 +414,6 @@ export default function App() {
       <main className="relative z-10 pb-40 px-4 pt-5 max-w-md mx-auto">
         {tab === 'home' && (
           <div className="space-y-6">
-            {/* Header estilo Spotify */}
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-full liquid-glass flex items-center justify-center text-xs font-bold">
@@ -279,7 +426,6 @@ export default function App() {
               </span>
             </div>
 
-            {/* Pills de filtro rápido */}
             <div className="flex gap-2 overflow-x-auto no-scrollbar">
               {['Todo', 'Música', 'Éxitos', 'Para ti'].map((chip, i) => (
                 <span
@@ -295,7 +441,6 @@ export default function App() {
               ))}
             </div>
 
-            {/* Rejilla 2 columnas estilo Spotify con Liquid Glass */}
             <div className="grid grid-cols-2 gap-2.5">
               {quickGrid.map((track) => (
                 <button
@@ -315,7 +460,6 @@ export default function App() {
               ))}
             </div>
 
-            {/* Carrusel horizontal */}
             <section className="space-y-3">
               <h2 className="text-lg font-bold tracking-tight">Tendencias para ti</h2>
               <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-1">
@@ -341,7 +485,6 @@ export default function App() {
               </div>
             </section>
 
-            {/* Lista de recomendaciones */}
             <section className="space-y-2.5">
               <h2 className="text-lg font-bold tracking-tight">Escuchado recientemente</h2>
               <div className="space-y-2">
@@ -368,18 +511,29 @@ export default function App() {
                         <p className="text-xs text-white/60 truncate">{track.artist}</p>
                       </div>
                     </div>
-                    <button
-                      onClick={(e) => toggleFavorite(track, e)}
-                      className="p-2 text-white/70 hover:text-white"
-                    >
-                      <Heart
-                        className={`w-4 h-4 ${
-                          favorites.some((f) => f.id === track.id)
-                            ? 'fill-emerald-400 text-emerald-400'
-                            : ''
-                        }`}
-                      />
-                    </button>
+                    <div className="flex items-center shrink-0">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setTrackToAdd(track);
+                        }}
+                        className="p-2 text-white/60 hover:text-white"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={(e) => toggleFavorite(track, e)}
+                        className="p-2 text-white/70 hover:text-white"
+                      >
+                        <Heart
+                          className={`w-4 h-4 ${
+                            favorites.some((f) => f.id === track.id)
+                              ? 'fill-emerald-400 text-emerald-400'
+                              : ''
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -451,44 +605,255 @@ export default function App() {
                       <p className="text-xs text-white/60 truncate">{track.artist}</p>
                     </div>
                   </div>
-                  <button
-                    onClick={(e) => toggleFavorite(track, e)}
-                    className="p-2 text-white/70"
-                  >
-                    <Heart
-                      className={`w-4 h-4 ${
-                        favorites.some((f) => f.id === track.id)
-                          ? 'fill-emerald-400 text-emerald-400'
-                          : ''
-                      }`}
-                    />
-                  </button>
+                  <div className="flex items-center shrink-0">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTrackToAdd(track);
+                      }}
+                      className="p-2 text-white/60 hover:text-white"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={(e) => toggleFavorite(track, e)}
+                      className="p-2 text-white/70"
+                    >
+                      <Heart
+                        className={`w-4 h-4 ${
+                          favorites.some((f) => f.id === track.id)
+                            ? 'fill-emerald-400 text-emerald-400'
+                            : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           </div>
         )}
 
-        {tab === 'library' && (
-          <div className="space-y-5">
+        {tab === 'library' && !activePlaylist && (
+          <div className="space-y-6">
             <div className="flex items-center justify-between">
               <h1 className="text-2xl font-bold tracking-tight">Tu biblioteca</h1>
-              <span className="text-xs text-white/60">{favorites.length} guardadas</span>
+              <button
+                onClick={() => setCreatingInLib(!creatingInLib)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-glass text-xs font-semibold active:scale-95 transition"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Nueva playlist</span>
+              </button>
             </div>
 
-            {favorites.length === 0 ? (
-              <div className="p-8 rounded-3xl liquid-glass-card text-center space-y-2">
-                <p className="text-sm font-semibold">Aún no tienes canciones guardadas</p>
+            {creatingInLib && (
+              <div className="p-3.5 rounded-2xl liquid-glass space-y-3">
+                <input
+                  type="text"
+                  value={newPlaylistName}
+                  onChange={(e) => setNewPlaylistName(e.target.value)}
+                  placeholder="Nombre de tu playlist..."
+                  autoFocus
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white/10 text-sm text-white placeholder-white/50 focus:outline-none"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    onClick={() => {
+                      setCreatingInLib(false);
+                      setNewPlaylistName('');
+                    }}
+                    className="px-3 py-1.5 rounded-xl text-xs text-white/70"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    onClick={() => createPlaylist(newPlaylistName)}
+                    className="px-4 py-1.5 rounded-xl bg-white text-black text-xs font-bold"
+                  >
+                    Crear
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Tus Playlists */}
+            <section className="space-y-2.5">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-white/50">
+                Playlists ({playlists.length})
+              </h2>
+              {playlists.length === 0 ? (
+                <div className="p-5 rounded-2xl liquid-glass-card text-center space-y-1">
+                  <p className="text-xs font-semibold">No has creado ninguna playlist todavía</p>
+                  <p className="text-[11px] text-white/55">
+                    Pulsa "+ Nueva playlist" o el botón + en cualquier canción.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {playlists.map((pl) => (
+                    <div
+                      key={pl.id}
+                      onClick={() => setActivePlaylistId(pl.id)}
+                      className="flex items-center justify-between p-2.5 rounded-2xl liquid-glass-card active:scale-[0.99] transition cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        {pl.tracks[0]?.cover ? (
+                          <img
+                            src={pl.tracks[0].cover}
+                            alt={pl.name}
+                            className="w-13 h-13 w-12 h-12 rounded-xl object-cover shrink-0"
+                          />
+                        ) : (
+                          <div className="w-12 h-12 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+                            <ListMusic className="w-5 h-5 text-white/60" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold truncate">{pl.name}</p>
+                          <p className="text-xs text-white/60">
+                            {pl.tracks.length}{' '}
+                            {pl.tracks.length === 1 ? 'canción' : 'canciones'}
+                          </p>
+                        </div>
+                      </div>
+                      {pl.tracks.length > 0 && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playTrack(pl.tracks[0], pl.tracks);
+                          }}
+                          className="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center shrink-0"
+                        >
+                          <Play className="w-4 h-4 fill-black ml-0.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Canciones favoritas */}
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-white/50">
+                  Tus Me gusta ({favorites.length})
+                </h2>
+              </div>
+
+              {favorites.length === 0 ? (
+                <div className="p-6 rounded-2xl liquid-glass-card text-center space-y-1">
+                  <p className="text-xs font-semibold">Aún no tienes canciones guardadas</p>
+                  <p className="text-[11px] text-white/55">
+                    Pulsa el corazón en cualquier canción para añadirla aquí.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {favorites.map((track) => (
+                    <div
+                      key={track.id}
+                      onClick={() => playTrack(track, favorites)}
+                      className="flex items-center justify-between p-2 rounded-2xl liquid-glass-card cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <img
+                          src={track.cover}
+                          alt={track.title}
+                          className="w-12 h-12 rounded-xl object-cover shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold truncate">{track.title}</p>
+                          <p className="text-xs text-white/60 truncate">{track.artist}</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center shrink-0">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTrackToAdd(track);
+                          }}
+                          className="p-2 text-white/60 hover:text-white"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={(e) => toggleFavorite(track, e)}
+                          className="p-2 text-emerald-400"
+                        >
+                          <Heart className="w-4 h-4 fill-emerald-400" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* VISTA DETALLE DE UNA PLAYLIST */}
+        {tab === 'library' && activePlaylist && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between">
+              <button
+                onClick={() => setActivePlaylistId(null)}
+                className="p-2 rounded-full liquid-glass-card"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <button
+                onClick={() => deletePlaylist(activePlaylist.id)}
+                className="p-2 rounded-full liquid-glass-card text-red-400"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-4">
+              {activePlaylist.tracks[0]?.cover ? (
+                <img
+                  src={activePlaylist.tracks[0].cover}
+                  alt={activePlaylist.name}
+                  className="w-24 h-24 rounded-2xl object-cover shadow-xl shrink-0"
+                />
+              ) : (
+                <div className="w-24 h-24 rounded-2xl liquid-glass flex items-center justify-center shrink-0">
+                  <ListMusic className="w-9 h-9 text-white/60" />
+                </div>
+              )}
+              <div className="min-w-0 space-y-1">
+                <h1 className="text-xl font-bold truncate">{activePlaylist.name}</h1>
                 <p className="text-xs text-white/60">
-                  Pulsa el corazón en cualquier canción para añadirla aquí.
+                  {activePlaylist.tracks.length}{' '}
+                  {activePlaylist.tracks.length === 1 ? 'canción' : 'canciones'}
+                </p>
+                {activePlaylist.tracks.length > 0 && (
+                  <button
+                    onClick={() => playTrack(activePlaylist.tracks[0], activePlaylist.tracks)}
+                    className="mt-2 inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white text-black text-xs font-bold active:scale-95 transition"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-black" />
+                    <span>Reproducir</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activePlaylist.tracks.length === 0 ? (
+              <div className="p-8 rounded-3xl liquid-glass-card text-center space-y-2">
+                <p className="text-sm font-semibold">Esta playlist está vacía</p>
+                <p className="text-xs text-white/60">
+                  Busca canciones y pulsa el icono + para meterlas aquí.
                 </p>
               </div>
             ) : (
               <div className="space-y-2">
-                {favorites.map((track) => (
+                {activePlaylist.tracks.map((track) => (
                   <div
                     key={track.id}
-                    onClick={() => playTrack(track, favorites)}
+                    onClick={() => playTrack(track, activePlaylist.tracks)}
                     className="flex items-center justify-between p-2 rounded-2xl liquid-glass-card cursor-pointer"
                   >
                     <div className="flex items-center gap-3 min-w-0">
@@ -503,10 +868,13 @@ export default function App() {
                       </div>
                     </div>
                     <button
-                      onClick={(e) => toggleFavorite(track, e)}
-                      className="p-2 text-emerald-400"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleTrackInPlaylist(activePlaylist.id, track);
+                      }}
+                      className="p-2 text-white/50 hover:text-red-400"
                     >
-                      <Heart className="w-4 h-4 fill-emerald-400" />
+                      <X className="w-4 h-4" />
                     </button>
                   </div>
                 ))}
@@ -515,6 +883,82 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* MODAL AÑADIR A PLAYLIST */}
+      {trackToAdd && (
+        <div
+          onClick={() => setTrackToAdd(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl liquid-glass p-5 space-y-4 border border-white/15"
+          >
+            <div className="flex items-center justify-between">
+              <div className="min-w-0 pr-2">
+                <p className="text-xs text-white/60">Añadir a playlist</p>
+                <p className="text-sm font-bold truncate">{trackToAdd.title}</p>
+              </div>
+              <button
+                onClick={() => setTrackToAdd(null)}
+                className="p-1.5 rounded-full bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Crear playlist rápida con esta canción */}
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newPlaylistName}
+                onChange={(e) => setNewPlaylistName(e.target.value)}
+                placeholder="Crear nueva playlist..."
+                className="flex-1 px-3.5 py-2 rounded-xl bg-white/10 text-xs text-white placeholder-white/50 focus:outline-none"
+              />
+              <button
+                onClick={() => createPlaylist(newPlaylistName, trackToAdd)}
+                className="px-3.5 py-2 rounded-xl bg-white text-black text-xs font-bold shrink-0"
+              >
+                Crear
+              </button>
+            </div>
+
+            {/* Lista de playlists existentes */}
+            <div className="max-h-56 overflow-y-auto space-y-2 no-scrollbar">
+              {playlists.map((pl) => {
+                const included = pl.tracks.some((t) => t.id === trackToAdd.id);
+                return (
+                  <button
+                    key={pl.id}
+                    onClick={() => toggleTrackInPlaylist(pl.id, trackToAdd)}
+                    className="w-full flex items-center justify-between p-2.5 rounded-2xl liquid-glass-card text-left"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+                        <ListMusic className="w-4 h-4 text-white/70" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold truncate">{pl.name}</p>
+                        <p className="text-[11px] text-white/55">
+                          {pl.tracks.length} canciones
+                        </p>
+                      </div>
+                    </div>
+                    <div
+                      className={`w-6 h-6 rounded-full flex items-center justify-center ${
+                        included ? 'bg-emerald-400 text-black' : 'border border-white/30'
+                      }`}
+                    >
+                      {included && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MINI REPRODUCTOR FLOTANTE + BARRA INFERIOR LIQUID GLASS */}
       <div className="fixed bottom-0 inset-x-0 z-30 px-3 pb-3 pt-2 max-w-md mx-auto space-y-2 bg-gradient-to-t from-[#070709] via-[#070709]/90 to-transparent">
@@ -558,7 +1002,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Barra de progreso ultrafina inferior */}
             <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-white/15">
               <div
                 className="h-full bg-white transition-all duration-150"
@@ -568,7 +1011,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Navegación inferior 3 pestañas estilo Spotify */}
         <nav className="rounded-2xl liquid-glass py-2 px-6 flex items-center justify-around">
           <button
             onClick={() => setTab('home')}
@@ -589,7 +1031,10 @@ export default function App() {
             <span>Buscar</span>
           </button>
           <button
-            onClick={() => setTab('library')}
+            onClick={() => {
+              setTab('library');
+              setActivePlaylistId(null);
+            }}
             className={`flex flex-col items-center gap-1 text-[10px] font-medium transition ${
               tab === 'library' ? 'text-white' : 'text-white/50'
             }`}
@@ -602,7 +1047,7 @@ export default function App() {
 
       {/* REPRODUCTOR EXPANDIDO PANTALLA COMPLETA */}
       {expanded && currentTrack && (
-        <div className="fixed inset-0 z-50 bg-[#070709] flex flex-col justify-between px-6 pt-8 pb-8 max-w-md mx-auto overflow-y-auto">
+        <div className="fixed inset-0 z-40 bg-[#070709] flex flex-col justify-between px-6 pt-8 pb-8 max-w-md mx-auto overflow-y-auto">
           <div
             className="pointer-events-none fixed inset-0 opacity-45 blur-[100px]"
             style={{
@@ -656,21 +1101,28 @@ export default function App() {
           )}
 
           <div className="relative z-10 space-y-5">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="text-xl font-bold truncate">{currentTrack.title}</h2>
                 <p className="text-sm text-white/65 truncate">
                   {statusMsg || currentTrack.artist}
                 </p>
               </div>
-              <button onClick={(e) => toggleFavorite(currentTrack, e)} className="p-2">
-                <Heart
-                  className={`w-6 h-6 ${isFav ? 'fill-emerald-400 text-emerald-400' : 'text-white/70'}`}
-                />
-              </button>
+              <div className="flex items-center shrink-0">
+                <button
+                  onClick={() => setTrackToAdd(currentTrack)}
+                  className="p-2 text-white/75 hover:text-white"
+                >
+                  <Plus className="w-6 h-6" />
+                </button>
+                <button onClick={(e) => toggleFavorite(currentTrack, e)} className="p-2">
+                  <Heart
+                    className={`w-6 h-6 ${isFav ? 'fill-emerald-400 text-emerald-400' : 'text-white/70'}`}
+                  />
+                </button>
+              </div>
             </div>
 
-            {/* Línea de tiempo */}
             <div className="space-y-1.5">
               <input
                 type="range"
@@ -680,7 +1132,9 @@ export default function App() {
                 onChange={(e) => {
                   const val = Number(e.target.value);
                   setProgress(val);
-                  if (audioRef.current) audioRef.current.currentTime = val;
+                  if (playerRef.current && playerReadyRef.current) {
+                    playerRef.current.seekTo(val, true);
+                  }
                 }}
                 className="w-full accent-white h-1 bg-white/20 rounded-lg cursor-pointer"
               />
@@ -690,7 +1144,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Controles principales */}
             <div className="flex items-center justify-between pt-1">
               <button className="p-2 text-white/60 hover:text-white">
                 <Shuffle className="w-5 h-5" />
